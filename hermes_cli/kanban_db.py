@@ -4726,30 +4726,36 @@ def complete_task(
         outcome = str(outcome).strip()
         if not outcome:
             raise ValueError("outcome must be a non-empty string when provided")
-    owner_gate = conn.execute(
-        "SELECT 1 FROM project_loops "
-        "WHERE current_owner_gate_task_id = ? AND status = 'owner_gate'",
-        (task_id,),
-    ).fetchone()
-    if owner_gate is not None and outcome not in {
-        "goal_complete",
-        "continue_bounded",
-        "stop",
-    }:
+    control_bindings = conn.execute(
+        "SELECT project_key, status, current_verify_task_id, current_owner_gate_task_id "
+        "FROM project_loops WHERE status NOT IN ('complete', 'stopped') "
+        "AND (current_verify_task_id = ? OR current_owner_gate_task_id = ?)",
+        (task_id, task_id),
+    ).fetchall()
+    if len(control_bindings) > 1:
         raise ValueError(
-            "owner gate completion requires outcome goal_complete, "
-            "continue_bounded, or stop"
+            f"{task_id} is bound to multiple non-terminal project loops; "
+            "refusing ambiguous completion"
         )
-
-    current_verify = conn.execute(
-        "SELECT 1 FROM project_loops WHERE current_verify_task_id = ?",
-        (task_id,),
-    ).fetchone()
-    if current_verify is not None and outcome not in VALID_PROJECT_LOOP_DECISIONS:
-        raise ValueError(
-            "project-loop Verify completion requires outcome goal_complete, "
-            "continue_bounded, owner_judgment_required, or stop"
-        )
+    if control_bindings:
+        binding = control_bindings[0]
+        if (
+            binding["status"] == "owner_gate"
+            and binding["current_owner_gate_task_id"] == task_id
+            and outcome not in {"goal_complete", "continue_bounded", "stop"}
+        ):
+            raise ValueError(
+                "owner gate completion requires outcome goal_complete, "
+                "continue_bounded, or stop"
+            )
+        if (
+            binding["current_verify_task_id"] == task_id
+            and outcome not in VALID_PROJECT_LOOP_DECISIONS
+        ):
+            raise ValueError(
+                "project-loop Verify completion requires outcome goal_complete, "
+                "continue_bounded, owner_judgment_required, or stop"
+            )
 
     # Gate: verify created_cards BEFORE the main write txn. A rejected
     # completion still needs an auditable event, so we emit it in a

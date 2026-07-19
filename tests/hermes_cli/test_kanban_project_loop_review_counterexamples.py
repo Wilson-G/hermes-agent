@@ -181,3 +181,49 @@ def test_owner_gate_completion_rolls_back_when_reconcile_fails_then_retries(
         state = kb.get_project_loop(conn, "expert-rollout")
         assert state.status == "complete"
         assert state.current_owner_gate_task_id is None
+
+
+@pytest.mark.parametrize("control_column, expected_status", [
+    ("current_verify_task_id", "active"),
+    ("current_owner_gate_task_id", "owner_gate"),
+])
+def test_ambiguous_control_completion_rolls_back_instead_of_advancing_one_loop(
+    tmp_path, control_column, expected_status
+):
+    path = tmp_path / "kanban.db"
+    kb._INITIALIZED_PATHS.discard(str(path.resolve()))
+    with kb.connect(path) as conn:
+        verify = _configured_loop(conn, tmp_path)
+        if control_column == "current_owner_gate_task_id":
+            control_task = kb.reconcile_project_loop(
+                conn,
+                project_key="expert-rollout",
+                verify_task_id=verify,
+                decision="owner_judgment_required",
+            ).owner_gate_task_id
+            assert control_task is not None
+        else:
+            control_task = verify
+
+        conn.execute(
+            "INSERT INTO project_loops "
+            "(project_key, goal, acceptance_criteria, status, max_rounds, max_tasks, "
+            "current_verify_task_id, current_owner_gate_task_id, created_at, updated_at) "
+            "VALUES (?, 'duplicate', '[\"no duplicate controls\"]', ?, 1, 1, ?, ?, 1, 1)",
+            (
+                "legacy-duplicate",
+                expected_status,
+                control_task if control_column == "current_verify_task_id" else None,
+                control_task if control_column == "current_owner_gate_task_id" else None,
+            ),
+        )
+
+        with pytest.raises(ValueError, match="multiple non-terminal project loops"):
+            kb.complete_task(conn, control_task, outcome="goal_complete")
+
+        assert kb.get_task(conn, control_task).status in {"ready", "blocked"}
+        primary = kb.get_project_loop(conn, "expert-rollout")
+        duplicate = kb.get_project_loop(conn, "legacy-duplicate")
+        assert primary is not None and duplicate is not None
+        assert primary.status == expected_status
+        assert duplicate.status == expected_status

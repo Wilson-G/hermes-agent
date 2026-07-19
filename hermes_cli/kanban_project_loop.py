@@ -51,16 +51,27 @@ def configure_project_loop(
         raise ValueError("project_key, goal, and acceptance_criteria are required")
     if int(max_rounds) < 1 or int(max_tasks) < 1:
         raise ValueError("max_rounds and max_tasks must be positive")
-    if kb.get_task(conn, verify_task_id) is None:
-        raise ValueError(f"unknown verify task: {verify_task_id}")
     now = int(time.time())
     with kb.write_txn(conn):
+        if kb.get_task(conn, verify_task_id) is None:
+            raise ValueError(f"unknown verify task: {verify_task_id}")
         existing = conn.execute(
             "SELECT status FROM project_loops WHERE project_key = ?", (key,)
         ).fetchone()
         if existing and existing["status"] in {"complete", "stopped"}:
             raise ValueError(
                 f"project loop {key} is {existing['status']}; terminal loops cannot be reconfigured"
+            )
+        binding = conn.execute(
+            "SELECT project_key FROM project_loops "
+            "WHERE project_key != ? AND status NOT IN ('complete', 'stopped') "
+            "AND (current_verify_task_id = ? OR current_owner_gate_task_id = ?)",
+            (key, verify_task_id, verify_task_id),
+        ).fetchone()
+        if binding is not None:
+            raise ValueError(
+                f"{verify_task_id} is already the active control task for "
+                f"project loop {binding['project_key']}"
             )
         conn.execute(
             "INSERT INTO project_loops "
@@ -452,12 +463,24 @@ def reconcile_from_completion(
     _in_transaction: bool = False,
 ) -> None:
     """Trigger only for the current Verify card of an opted-in project loop."""
-    gate = conn.execute(
-        "SELECT 1 FROM project_loops "
-        "WHERE current_owner_gate_task_id = ? AND status = 'owner_gate'",
-        (task_id,),
-    ).fetchone()
-    if gate is not None:
+    bindings = conn.execute(
+        "SELECT project_key, status, current_verify_task_id, current_owner_gate_task_id "
+        "FROM project_loops WHERE status NOT IN ('complete', 'stopped') "
+        "AND (current_verify_task_id = ? OR current_owner_gate_task_id = ?)",
+        (task_id, task_id),
+    ).fetchall()
+    if len(bindings) > 1:
+        raise ValueError(
+            f"{task_id} is bound to multiple non-terminal project loops; "
+            "refusing ambiguous completion"
+        )
+    if not bindings:
+        return
+    binding = bindings[0]
+    if (
+        binding["status"] == "owner_gate"
+        and binding["current_owner_gate_task_id"] == task_id
+    ):
         payload = metadata.get("project_loop") if isinstance(metadata, dict) else {}
         if not isinstance(payload, dict):
             payload = {}
@@ -469,21 +492,16 @@ def reconcile_from_completion(
             _in_transaction=_in_transaction,
         )
         return
-    if outcome not in kb.VALID_PROJECT_LOOP_DECISIONS:
+    if binding["status"] != "active" or binding["current_verify_task_id"] != task_id:
         return
-    row = conn.execute(
-        "SELECT project_key FROM project_loops "
-        "WHERE current_verify_task_id = ? AND status = 'active'",
-        (task_id,),
-    ).fetchone()
-    if row is None:
+    if outcome not in kb.VALID_PROJECT_LOOP_DECISIONS:
         return
     payload = metadata.get("project_loop") if isinstance(metadata, dict) else {}
     if not isinstance(payload, dict):
         payload = {}
     reconcile_project_loop(
         conn,
-        project_key=row["project_key"],
+        project_key=binding["project_key"],
         verify_task_id=task_id,
         decision=outcome,
         next_steps=payload.get("next_steps") or (),

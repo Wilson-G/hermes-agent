@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import threading
+
+import pytest
+
 from hermes_cli import kanban_db as kb
 
 
@@ -120,6 +124,107 @@ def test_project_loop_reconcile_is_idempotent(tmp_path, monkeypatch):
         assert second.created_task_ids == first.created_task_ids
         assert len(kb.list_project_loop_round_tasks(conn, "expert-rollout")) == 4
         assert kb.get_project_loop(conn, "expert-rollout").rounds_used == 1
+
+
+def test_configure_rejects_a_verify_already_bound_to_an_active_loop(tmp_path, monkeypatch):
+    path = _board(tmp_path, monkeypatch)
+    with kb.connect(path) as conn:
+        verify = _configured_loop(conn, tmp_path)
+
+        with pytest.raises(ValueError, match="already the active control task"):
+            kb.configure_project_loop(
+                conn,
+                project_key="second-project",
+                goal="Must not share Verify control",
+                acceptance_criteria=["one control card per active loop"],
+                verify_task_id=verify,
+                max_rounds=3,
+                max_tasks=12,
+            )
+
+        assert kb.get_project_loop(conn, "second-project") is None
+
+
+def test_configure_rejects_an_open_owner_gate_as_another_loop_verify(
+    tmp_path, monkeypatch
+):
+    path = _board(tmp_path, monkeypatch)
+    with kb.connect(path) as conn:
+        verify = _configured_loop(conn, tmp_path)
+        gate = kb.reconcile_project_loop(
+            conn,
+            project_key="expert-rollout",
+            verify_task_id=verify,
+            decision="owner_judgment_required",
+        ).owner_gate_task_id
+        assert gate is not None
+
+        with pytest.raises(ValueError, match="already the active control task"):
+            kb.configure_project_loop(
+                conn,
+                project_key="second-project",
+                goal="Must not steal an owner gate",
+                acceptance_criteria=["one control card per active loop"],
+                verify_task_id=gate,
+                max_rounds=3,
+                max_tasks=12,
+            )
+
+        assert kb.get_project_loop(conn, "second-project") is None
+
+
+def test_concurrent_configuration_allows_only_one_active_verify_binding(
+    tmp_path, monkeypatch
+):
+    path = _board(tmp_path, monkeypatch)
+    with kb.connect(path) as conn:
+        verify = kb.create_task(conn, title="Shared Verify")
+
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
+    outcomes_lock = threading.Lock()
+
+    def configure(project_key: str) -> None:
+        try:
+            with kb.connect(path) as conn:
+                barrier.wait(timeout=5)
+                kb.configure_project_loop(
+                    conn,
+                    project_key=project_key,
+                    goal="Race only permits one controller",
+                    acceptance_criteria=["no duplicate binding"],
+                    verify_task_id=verify,
+                    max_rounds=3,
+                    max_tasks=12,
+                )
+            outcome: object = project_key
+        except BaseException as exc:  # pragma: no cover - asserted below
+            outcome = exc
+        with outcomes_lock:
+            outcomes.append(outcome)
+
+    threads = [
+        threading.Thread(target=configure, args=(project_key,))
+        for project_key in ("project-a", "project-b")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert len(outcomes) == 2
+    assert len([outcome for outcome in outcomes if isinstance(outcome, str)]) == 1
+    errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+    assert len(errors) == 1
+    assert "already the active control task" in str(errors[0])
+
+    with kb.connect(path) as conn:
+        active = conn.execute(
+            "SELECT project_key FROM project_loops WHERE status = 'active' "
+            "AND current_verify_task_id = ?",
+            (verify,),
+        ).fetchall()
+    assert len(active) == 1
 
 
 def test_continue_without_next_steps_fails_closed(tmp_path, monkeypatch):
