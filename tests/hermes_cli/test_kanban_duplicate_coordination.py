@@ -36,18 +36,26 @@ def test_review_requires_changed_input_fingerprint(tmp_path, monkeypatch):
     conn.commit()
 
     assert kb.claim_review_task(conn, task_id, claimer="reviewer:1") is not None
-    run_id = kb.get_task(conn, task_id).current_run_id
-    assert kb.reclaim_task(conn, task_id, signal_fn=lambda *_: None)
-    conn.execute("UPDATE tasks SET status='review' WHERE id=?", (task_id,))
-    conn.commit()
+    kb._mark_review_spawned(conn, task_id, 12345)
+    first_run_id = kb.get_task(conn, task_id).current_run_id
+    with kb.write_txn(conn):
+        kb._end_run(conn, task_id, outcome="completed", status="done")
+        conn.execute(
+            "UPDATE tasks SET status='review', claim_lock=NULL, "
+            "claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (task_id,),
+        )
+    task = kb.get_task(conn, task_id)
+    assert task is not None
+    assert task.status == "review"
+    assert task.review_last_fingerprint == "sha256:a"
     assert kb.claim_review_task(conn, task_id, claimer="reviewer:2") is None
-
     conn.execute(
         "UPDATE tasks SET review_input_fingerprint='sha256:b' WHERE id=?", (task_id,)
     )
     conn.commit()
     assert kb.claim_review_task(conn, task_id, claimer="reviewer:3") is not None
-    assert kb.get_task(conn, task_id).current_run_id != run_id
+    assert kb.get_task(conn, task_id).current_run_id != first_run_id
 
 
 def test_review_claim_rechecks_conditional_parent_dependencies(tmp_path, monkeypatch):
@@ -310,19 +318,24 @@ def test_expert_pur_727_cli_dispatcher_canary(tmp_path, monkeypatch):
     ).fetchone()["n"] == 1
 
     assert kb.reclaim_task(conn, review, signal_fn=lambda *_: None)
-    conn.execute("UPDATE tasks SET status='review' WHERE id=?", (review,))
-    conn.commit()
     run_count = conn.execute(
         "SELECT count(*) AS n FROM task_runs WHERE task_id=?", (review,)
     ).fetchone()["n"]
-    assert review not in {
+    assert review in {
         task_id for task_id, _, _ in kb.dispatch_once(
             conn, spawn_fn=fake_spawn
         ).spawned
     }
     assert conn.execute(
         "SELECT count(*) AS n FROM task_runs WHERE task_id=?", (review,)
-    ).fetchone()["n"] == run_count
+    ).fetchone()["n"] == run_count + 1
+    with kb.write_txn(conn):
+        kb._end_run(conn, review, outcome="completed", status="done")
+        conn.execute(
+            "UPDATE tasks SET status='review', claim_lock=NULL, "
+            "claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (review,),
+        )
     conn.close()
 
     assert "Review queued" in kc.run_slash(

@@ -3927,6 +3927,146 @@ def test_dispatch_review_spawns_with_correct_skills(
     assert spawned_tasks[0].skills == ["sdlc-review"]
 
 
+def test_dispatch_review_spawn_failure_restores_review_and_fingerprint(
+    kanban_home, all_assignees_spawnable,
+):
+    def boom(task, workspace, board=None):
+        raise RuntimeError("review spawn failed")
+
+    with kb.connect() as conn:
+        t = kb.create_task(
+            conn,
+            title="review spawn failure",
+            assignee="alice",
+            review_input_fingerprint="sha256:new",
+        )
+        conn.execute(
+            "UPDATE tasks SET status='review', review_last_fingerprint='sha256:old' "
+            "WHERE id=?",
+            (t,),
+        )
+        conn.commit()
+
+        kb.dispatch_once(conn, spawn_fn=boom, failure_limit=3)
+
+        task = kb.get_task(conn, t)
+        assert task.status == "review"
+        assert task.claim_lock is None
+        assert task.review_last_fingerprint == "sha256:old"
+        assert kb.latest_run(conn, t).outcome == "spawn_failed"
+
+
+def test_review_timeout_restores_review_and_fingerprint(
+    kanban_home, monkeypatch,
+):
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+
+    with kb.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        t = kb.create_task(
+            conn,
+            title="review timeout",
+            assignee="alice",
+            max_runtime_seconds=1,
+            review_input_fingerprint="sha256:new",
+        )
+        conn.execute(
+            "UPDATE tasks SET status='review', review_last_fingerprint='sha256:old' "
+            "WHERE id=?",
+            (t,),
+        )
+        conn.commit()
+        kb.claim_review_task(conn, t, claimer=f"{host}:review-timeout")
+        kb._mark_review_spawned(conn, t, 999999)
+        run_id = kb.get_task(conn, t).current_run_id
+        old_started = int(time.time()) - 10
+        conn.execute(
+            "UPDATE task_runs SET started_at=? WHERE id=?",
+            (old_started, run_id),
+        )
+        conn.commit()
+
+        assert kb.enforce_max_runtime(conn, signal_fn=lambda *_: None) == [t]
+        task = kb.get_task(conn, t)
+        assert task.status == "review"
+        assert task.review_last_fingerprint == "sha256:old"
+
+
+@pytest.mark.parametrize("recovery", ["crash", "reclaim"])
+def test_review_crash_and_reclaim_restore_review_path(
+    kanban_home, monkeypatch, recovery,
+):
+    with kb.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        t = kb.create_task(
+            conn,
+            title=f"review {recovery}",
+            assignee="alice",
+            review_input_fingerprint="sha256:new",
+        )
+        conn.execute(
+            "UPDATE tasks SET status='review', review_last_fingerprint='sha256:old' "
+            "WHERE id=?",
+            (t,),
+        )
+        conn.commit()
+        kb.claim_review_task(conn, t, claimer=f"{host}:review-{recovery}")
+        kb._mark_review_spawned(conn, t, 999999)
+
+        if recovery == "crash":
+            monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+            monkeypatch.setattr(kb, "_resolve_crash_grace_seconds", lambda: 0)
+            assert kb.detect_crashed_workers(conn) == [t]
+        else:
+            assert kb.reclaim_task(conn, t, signal_fn=lambda *_: None)
+
+        task = kb.get_task(conn, t)
+        assert task.status == "review"
+        assert task.review_last_fingerprint == "sha256:old"
+
+
+def test_review_retry_spawns_exactly_one_reviewer(
+    kanban_home, all_assignees_spawnable,
+):
+    attempts = []
+
+    def flaky_spawn(task, workspace, board=None):
+        attempts.append(task.skills)
+        if len(attempts) == 1:
+            raise RuntimeError("first review spawn failed")
+        return 4242
+
+    with kb.connect() as conn:
+        t = kb.create_task(
+            conn,
+            title="review retry",
+            assignee="alice",
+            review_input_fingerprint="sha256:new",
+        )
+        conn.execute(
+            "UPDATE tasks SET status='review', review_last_fingerprint='sha256:old' "
+            "WHERE id=?",
+            (t,),
+        )
+        conn.commit()
+
+        first = kb.dispatch_once(conn, spawn_fn=flaky_spawn, failure_limit=3)
+        second = kb.dispatch_once(conn, spawn_fn=flaky_spawn, failure_limit=3)
+        third = kb.dispatch_once(conn, spawn_fn=flaky_spawn, failure_limit=3)
+
+        assert first.spawned == []
+        assert [task_id for task_id, _, _ in second.spawned] == [t]
+        assert third.spawned == []
+        assert attempts == [["sdlc-review"], ["sdlc-review"]]
+        task = kb.get_task(conn, t)
+        assert task.status == "running"
+        assert task.review_last_fingerprint == "sha256:new"
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM task_runs WHERE task_id=?",
+            (t,),
+        ).fetchone()["n"] == 2
+
+
 def test_dispatch_review_skips_unassigned(kanban_home):
     """Unassigned review tasks go to skipped_unassigned, not spawned."""
     with kb.connect() as conn:

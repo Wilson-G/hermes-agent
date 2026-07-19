@@ -3749,6 +3749,36 @@ def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return int(row["current_run_id"]) if row and row["current_run_id"] else None
 
 
+def _restore_active_run_for_retry(conn: sqlite3.Connection, task_id: str) -> str:
+    """Restore review bookkeeping and return the owning queue status.
+
+    Review claims temporarily use ``running`` like implementation claims, but
+    every non-terminal recovery must return them to ``review`` so only the
+    reviewer dispatch path can pick them up again.
+    """
+    run_id = _current_run_id(conn, task_id)
+    if run_id is None:
+        return "ready"
+    row = conn.execute(
+        "SELECT payload FROM task_events "
+        "WHERE task_id = ? AND run_id = ? AND kind = 'claimed' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, run_id),
+    ).fetchone()
+    if row and row["payload"]:
+        try:
+            payload = json.loads(row["payload"])
+            if payload.get("source_status") == "review":
+                conn.execute(
+                    "UPDATE tasks SET review_last_fingerprint = ? WHERE id = ?",
+                    (payload.get("review_previous_fingerprint"), task_id),
+                )
+                return "review"
+        except (TypeError, ValueError):
+            pass
+    return "ready"
+
+
 def _synthesize_ended_run(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4227,11 +4257,6 @@ def claim_review_task(
         )
         if cur.rowcount != 1:
             return None
-        if review_row is not None and review_row["review_input_fingerprint"] is not None:
-            conn.execute(
-                "UPDATE tasks SET review_last_fingerprint = review_input_fingerprint "
-                "WHERE id = ?", (task_id,),
-            )
         trow = conn.execute(
             "SELECT assignee, max_runtime_seconds, current_step_key "
             "FROM tasks WHERE id = ?",
@@ -4263,7 +4288,9 @@ def claim_review_task(
         _append_event(
             conn, task_id, "claimed",
             {"lock": lock, "expires": expires, "run_id": run_id,
-             "source_status": "review"},
+             "source_status": "review",
+             "review_input_fingerprint": current,
+             "review_previous_fingerprint": previous},
             run_id=run_id,
         )
         return get_task(conn, task_id)
@@ -4406,12 +4433,13 @@ def release_stale_claims(
             )
             continue
         with write_txn(conn):
+            retry_status = _restore_active_run_for_retry(conn, row["id"])
             cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL "
                 "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
                 "AND claim_expires IS NOT NULL AND claim_expires < ?",
-                (row["id"], row["claim_lock"], now),
+                (retry_status, row["id"], row["claim_lock"], now),
             )
             if cur.rowcount != 1:
                 continue
@@ -4478,12 +4506,13 @@ def reclaim_task(
         row["worker_pid"], prev_lock, signal_fn=signal_fn,
     )
     with write_txn(conn):
+        retry_status = _restore_active_run_for_retry(conn, task_id)
         cur = conn.execute(
-            "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+            "UPDATE tasks SET status = ?, claim_lock = NULL, "
             "claim_expires = NULL, worker_pid = NULL "
             "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
             "AND claim_lock IS ?",
-            (task_id, prev_lock),
+            (retry_status, task_id, prev_lock),
         )
         if cur.rowcount != 1:
             return False
@@ -7169,13 +7198,14 @@ def enforce_max_runtime(
                     pass
 
         with write_txn(conn):
+            retry_status = _restore_active_run_for_retry(conn, tid)
             cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (tid, pid, row["claim_lock"]),
+                (retry_status, tid, pid, row["claim_lock"]),
             )
             if cur.rowcount == 1:
                 payload = {
@@ -7295,13 +7325,14 @@ def detect_stale_running(
             continue
 
         with write_txn(conn):
+            retry_status = _restore_active_run_for_retry(conn, tid)
             cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND claim_lock IS ?",
-                (tid, row["claim_lock"]),
+                (retry_status, tid, row["claim_lock"]),
             )
             if cur.rowcount != 1:
                 continue
@@ -7553,12 +7584,13 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     event_payload["exit_kind"] = kind
                     event_payload["exit_code"] = code
 
+            retry_status = _restore_active_run_for_retry(conn, row["id"])
             cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (row["id"], pid, row["claim_lock"]),
+                (retry_status, row["id"], pid, row["claim_lock"]),
             )
             if cur.rowcount == 1:
                 # Rate-limited requeues are a clean release, not a crash —
@@ -7758,6 +7790,7 @@ def _record_task_failure(
         failure_limit = DEFAULT_FAILURE_LIMIT
     blocked = False
     with write_txn(conn):
+        retry_status = _restore_active_run_for_retry(conn, task_id) if release_claim else None
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries "
             "FROM tasks WHERE id = ?", (task_id,),
@@ -7787,7 +7820,7 @@ def _record_task_failure(
                     "UPDATE tasks SET status = 'blocked', claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
-                    "WHERE id = ? AND status IN ('running', 'ready')",
+                    "WHERE id = ? AND status IN ('running', 'ready', 'review')",
                     (failures, error[:500], task_id),
                 )
             else:
@@ -7797,7 +7830,7 @@ def _record_task_failure(
                 conn.execute(
                     "UPDATE tasks SET status = 'blocked', "
                     "consecutive_failures = ?, last_failure_error = ? "
-                    "WHERE id = ? AND status IN ('ready', 'running')",
+                    "WHERE id = ? AND status IN ('ready', 'review', 'running')",
                     (failures, error[:500], task_id),
                 )
             run_id = None
@@ -7832,11 +7865,11 @@ def _record_task_failure(
             if release_claim:
                 # Spawn path: transition running → ready + clear claim.
                 conn.execute(
-                    "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
-                    (failures, error[:500], task_id),
+                    (retry_status, failures, error[:500], task_id),
                 )
             else:
                 # Timeout/crash path: task is already at ``ready`` via
@@ -7900,6 +7933,33 @@ def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
                 (int(pid), run_id),
             )
         _append_event(conn, task_id, "spawned", {"pid": int(pid)}, run_id=run_id)
+
+
+def _mark_review_spawned(
+    conn: sqlite3.Connection,
+    task_id: str,
+    pid: Optional[int],
+) -> None:
+    """Atomically commit a successful reviewer launch and its fingerprint."""
+    with write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET review_last_fingerprint = review_input_fingerprint, "
+            "worker_pid = ? WHERE id = ? AND status = 'running'",
+            (int(pid) if pid else None, task_id),
+        )
+        run_id = _current_run_id(conn, task_id)
+        if run_id is not None and pid:
+            conn.execute(
+                "UPDATE task_runs SET worker_pid = ? WHERE id = ?",
+                (int(pid), run_id),
+            )
+        _append_event(
+            conn,
+            task_id,
+            "spawned",
+            {"pid": int(pid) if pid else None, "source_status": "review"},
+            run_id=run_id,
+        )
 
 
 def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
@@ -8570,8 +8630,7 @@ def _dispatch_once_locked(
                     pid = _spawn(claimed, str(workspace))
             except (TypeError, ValueError):
                 pid = _spawn(claimed, str(workspace))
-            if pid:
-                _set_worker_pid(conn, claimed.id, int(pid))
+            _mark_review_spawned(conn, claimed.id, int(pid) if pid else None)
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
         except Exception as exc:
