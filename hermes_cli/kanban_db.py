@@ -7914,7 +7914,13 @@ def _record_spawn_failure(
     )
 
 
-def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
+def _set_worker_pid(
+    conn: sqlite3.Connection,
+    task_id: str,
+    pid: int,
+    *,
+    expected_run_id: Optional[int] = None,
+) -> None:
     """Record the spawned child's pid + emit a ``spawned`` event.
 
     The event's payload carries the pid so a human reading ``hermes kanban
@@ -7922,16 +7928,30 @@ def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
     the drawer.
     """
     with write_txn(conn):
+        run_id = expected_run_id
+        if run_id is None:
+            run_id = _current_run_id(conn, task_id)
+        if run_id is None:
+            return
+        owned_run = conn.execute(
+            "SELECT 1 FROM task_runs r "
+            "JOIN task_events claimed "
+            "ON claimed.task_id = r.task_id AND claimed.run_id = r.id "
+            "WHERE r.id = ? AND r.task_id = ? AND claimed.kind = 'claimed' "
+            "AND json_extract(claimed.payload, '$.run_id') = r.id",
+            (int(run_id), task_id),
+        ).fetchone()
+        if owned_run is None:
+            return
         conn.execute(
-            "UPDATE tasks SET worker_pid = ? WHERE id = ?",
-            (int(pid), task_id),
+            "UPDATE tasks SET worker_pid = ? "
+            "WHERE id = ? AND current_run_id = ?",
+            (int(pid), task_id, int(run_id)),
         )
-        run_id = _current_run_id(conn, task_id)
-        if run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET worker_pid = ? WHERE id = ?",
-                (int(pid), run_id),
-            )
+        conn.execute(
+            "UPDATE task_runs SET worker_pid = ? WHERE id = ? AND task_id = ?",
+            (int(pid), int(run_id), task_id),
+        )
         _append_event(conn, task_id, "spawned", {"pid": int(pid)}, run_id=run_id)
 
 
@@ -8536,7 +8556,12 @@ def _dispatch_once_locked(
             except (TypeError, ValueError):
                 pid = _spawn(claimed, str(workspace))
             if pid:
-                _set_worker_pid(conn, claimed.id, int(pid))
+                _set_worker_pid(
+                    conn,
+                    claimed.id,
+                    int(pid),
+                    expected_run_id=claimed.current_run_id,
+                )
             # NOTE: we intentionally do NOT reset consecutive_failures
             # here. A successful spawn proves the worker can start but
             # doesn't prove the run will succeed. Under unified

@@ -511,7 +511,7 @@ def reconcile_from_completion(
 
 
 def mark_launched_rounds(conn: sqlite3.Connection) -> int:
-    """Mark awaiting rounds active only after dispatcher spawn succeeds."""
+    """Mark awaiting rounds active after a current round run really spawned."""
     rows = conn.execute(
         "SELECT project_key, rounds_used FROM project_loops "
         "WHERE status = 'awaiting_launch'"
@@ -521,11 +521,17 @@ def mark_launched_rounds(conn: sqlite3.Connection) -> int:
         observed = conn.execute(
             "SELECT 1 FROM project_loop_tasks plt "
             "JOIN task_runs r ON r.task_id = plt.task_id "
-            "JOIN tasks t ON t.id = plt.task_id AND t.current_run_id = r.id "
+            "JOIN task_events e ON e.task_id = plt.task_id AND e.run_id = r.id "
+            "JOIN task_events claimed "
+            "ON claimed.task_id = plt.task_id AND claimed.run_id = r.id "
             "WHERE plt.project_key = ? AND plt.round_no = ? AND plt.role = 'work' "
-            "AND t.status = 'running' "
-            "AND r.status = 'running' AND r.ended_at IS NULL "
-            "AND r.outcome IS NULL AND r.worker_pid IS NOT NULL "
+            "AND r.id = (SELECT MAX(current.id) FROM task_runs current "
+            "            WHERE current.task_id = plt.task_id) "
+            "AND r.worker_pid IS NOT NULL "
+            "AND e.kind = 'spawned' "
+            "AND json_extract(e.payload, '$.pid') = r.worker_pid "
+            "AND claimed.kind = 'claimed' "
+            "AND json_extract(claimed.payload, '$.run_id') = r.id "
             "LIMIT 1",
             (row["project_key"], row["rounds_used"]),
         ).fetchone()
