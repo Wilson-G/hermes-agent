@@ -9924,11 +9924,23 @@ def latest_summaries(
 
 
 # Public project-loop API remains reachable from kanban_db, while the focused
-# implementation lives outside this already-large persistence module.
-from hermes_cli.kanban_project_loop import (  # noqa: E402
-    configure_project_loop,
-    get_project_loop,
-    list_project_loop_round_tasks,
-    reconcile_owner_gate,
-    reconcile_project_loop,
+# implementation lives outside this already-large persistence module. Resolve
+# these compatibility exports lazily so kanban_project_loop can import this
+# module for its persistence primitives without creating an import cycle.
+_PROJECT_LOOP_EXPORTS = frozenset(
+    {
+        "configure_project_loop",
+        "get_project_loop",
+        "list_project_loop_round_tasks",
+        "reconcile_owner_gate",
+        "reconcile_project_loop",
+    }
 )
+
+
+def __getattr__(name: str):
+    if name not in _PROJECT_LOOP_EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from hermes_cli import kanban_project_loop
+
+    return getattr(kanban_project_loop, name)
