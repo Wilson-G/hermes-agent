@@ -192,6 +192,34 @@
     return Object.assign({}, patch, { result: summary, summary });
   }
 
+  function resolveBulkCompletionOutcomes(tasks) {
+    const controls = (tasks || []).filter(function (task) {
+      return Array.isArray(task.required_completion_outcomes);
+    });
+    if (controls.length === 0) return { required: false, outcomes: [], error: null };
+    let outcomes = controls[0].required_completion_outcomes.slice();
+    for (let i = 1; i < controls.length; i++) {
+      const allowed = new Set(controls[i].required_completion_outcomes);
+      outcomes = outcomes.filter(function (outcome) { return allowed.has(outcome); });
+    }
+    if (outcomes.length === 0) {
+      return {
+        required: true,
+        outcomes: [],
+        error: "Selected control tasks do not share a compatible completion outcome. Complete them separately.",
+      };
+    }
+    return { required: true, outcomes: outcomes, error: null };
+  }
+
+  // The bundle has no build-time module boundary. Expose the real component
+  // only when a test harness explicitly provides this object before loading.
+  if (window.__HERMES_KANBAN_TESTING__) {
+    window.__HERMES_KANBAN_TESTING__.BulkActionBar = function (props) {
+      return BulkActionBar(props);
+    };
+  }
+
   const API = "/api/plugins/kanban";
   const MIME_TASK = "text/x-hermes-task";
 
@@ -1087,6 +1115,9 @@
         }),
        selectedIds.size > 0 ? h(BulkActionBar, {
          count: selectedIds.size,
+         selectedTasks: boardData.columns.reduce(function (acc, column) {
+           return acc.concat(column.tasks.filter(function (task) { return selectedIds.has(task.id); }));
+         }, []),
          assignees: (boardData && boardData.assignees) || [],
          onApply: applyBulk,
          onClear: clearSelected,
@@ -2256,6 +2287,10 @@
     const [assignee, setAssignee] = useState("");
     const [reclaimFirst, setReclaimFirst] = useState(false);
     const [priority, setPriority] = useState("");
+    const [completionOutcome, setCompletionOutcome] = useState("");
+    const completion = resolveBulkCompletionOutcomes(props.selectedTasks);
+    const completionOutcomeValid = !completion.required ||
+      completion.outcomes.indexOf(completionOutcome) !== -1;
     return h("div", { className: "hermes-kanban-bulk" },
       h("span", { className: "hermes-kanban-bulk-count" },
         `${props.count} ${tx(t, "selected", "selected")}`),
@@ -2283,12 +2318,31 @@
       }, "Unblock"),
       h(Button, {
         onClick: function () {
-          props.onApply({ status: "done" },
+          if (completion.error || !completionOutcomeValid) return;
+          const patch = { status: "done" };
+          if (completion.required) patch.outcome = completionOutcome;
+          props.onApply(patch,
             tx(t, "markDone", "Mark {n} task(s) as done?", { n: props.count }));
         },
         size: "sm",
+        disabled: !!completion.error || !completionOutcomeValid,
         title: "Mark selected tasks as done. Releases any claims and unblocks dependent children. You'll be asked for a completion summary.",
       }, tx(t, "complete", "Complete")),
+      completion.required && !completion.error ? h(Select, Object.assign({
+        value: completionOutcome,
+        className: "h-7 text-xs",
+        title: "Required completion outcome for the selected Project Loop control task(s).",
+        "aria-label": "Completion outcome",
+      }, selectChangeHandler(setCompletionOutcome)),
+        h(SelectOption, { value: "" }, "— completion outcome —"),
+        completion.outcomes.map(function (outcome) {
+          return h(SelectOption, { key: outcome, value: outcome }, outcome);
+        }),
+      ) : null,
+      completion.error ? h("span", {
+        className: "text-xs text-destructive",
+        role: "alert",
+      }, completion.error) : null,
       h(Button, {
         onClick: function () {
           props.onApply({ archive: true },

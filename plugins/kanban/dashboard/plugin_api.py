@@ -159,6 +159,7 @@ def _task_dict(
     task: kanban_db.Task,
     *,
     latest_summary: Optional[str] = None,
+    completion_outcomes: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     d = asdict(task)
     # Add derived age metrics so the UI can colour stale cards without
@@ -172,8 +173,43 @@ def _task_dict(
     # ``task_runs.summary`` (the kanban-worker pattern) instead of
     # ``tasks.result``. ``None`` when no run has produced a summary yet.
     d["latest_summary"] = latest_summary
+    # Project-loop control cards cannot be completed without a decision.
+    # Expose the existing backend contract so dashboard completion controls
+    # can collect a valid value instead of learning about it from a rejected
+    # write. Ordinary tasks keep ``None`` and their legacy payload unchanged.
+    d["required_completion_outcomes"] = completion_outcomes
     # Keep body short on list endpoints; full body comes from /tasks/:id.
     return d
+
+
+def _required_completion_outcomes(
+    conn: sqlite3.Connection,
+    task_ids: list[str],
+) -> dict[str, list[str]]:
+    """Return the allowed outcome set for active project-loop control cards."""
+    if not task_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in task_ids)
+    rows = conn.execute(
+        "SELECT status, current_verify_task_id, current_owner_gate_task_id "
+        "FROM project_loops WHERE status NOT IN ('complete', 'stopped') AND "
+        f"(current_verify_task_id IN ({placeholders}) OR "
+        f"current_owner_gate_task_id IN ({placeholders}))",
+        tuple(task_ids) + tuple(task_ids),
+    ).fetchall()
+    requirements: dict[str, list[str]] = {}
+    verify_outcomes = [
+        "goal_complete", "continue_bounded", "owner_judgment_required", "stop",
+    ]
+    owner_outcomes = ["goal_complete", "continue_bounded", "stop"]
+    for row in rows:
+        verify_id = row["current_verify_task_id"]
+        if verify_id in task_ids:
+            requirements[verify_id] = verify_outcomes
+        owner_id = row["current_owner_gate_task_id"]
+        if row["status"] == "owner_gate" and owner_id in task_ids:
+            requirements[owner_id] = owner_outcomes
+    return requirements
 
 
 def _event_dict(event: kanban_db.Event) -> dict[str, Any]:
@@ -457,14 +493,20 @@ def get_board(
         # window-function query (avoids N+1 ``latest_summary`` calls
         # for boards with hundreds of tasks). Truncated to a card-size
         # preview here — the full text is available via /tasks/:id.
-        summary_map = kanban_db.latest_summaries(conn, [t.id for t in tasks])
+        task_ids = [t.id for t in tasks]
+        summary_map = kanban_db.latest_summaries(conn, task_ids)
+        outcome_map = _required_completion_outcomes(conn, task_ids)
 
         for t in tasks:
             full = summary_map.get(t.id)
             preview = (
                 full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None
             )
-            d = _task_dict(t, latest_summary=preview)
+            d = _task_dict(
+                t,
+                latest_summary=preview,
+                completion_outcomes=outcome_map.get(t.id),
+            )
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
@@ -545,7 +587,12 @@ def get_task(
         # operators can read the complete worker handoff without making
         # a second round-trip. Cards on /board carry a 200-char preview.
         full_summary = kanban_db.latest_summary(conn, task_id)
-        task_d = _task_dict(task, latest_summary=full_summary)
+        outcome_map = _required_completion_outcomes(conn, [task_id])
+        task_d = _task_dict(
+            task,
+            latest_summary=full_summary,
+            completion_outcomes=outcome_map.get(task_id),
+        )
         links = _links_for(conn, task_id)
         child_ids = links["children"]
         child_summaries = kanban_db.latest_summaries(conn, child_ids)

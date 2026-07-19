@@ -1267,6 +1267,80 @@ def test_bulk_status_done_forwards_outcome_and_unlocks_conditional_children(clie
         assert kb.get_task(conn, child["id"]).status == "ready"
 
 
+def test_board_exposes_required_outcomes_for_verify_and_owner_gate(client):
+    with kb.connect() as conn:
+        verify = kb.create_task(conn, title="Verify", assignee="reviewer")
+        kb.configure_project_loop(
+            conn,
+            project_key="dashboard-contract",
+            goal="Expose control decisions",
+            acceptance_criteria=["Dashboard can submit the required outcome"],
+            verify_task_id=verify,
+            max_rounds=2,
+            max_tasks=4,
+        )
+
+    board = client.get("/api/plugins/kanban/board").json()
+    tasks = {task["id"]: task for column in board["columns"] for task in column["tasks"]}
+    assert tasks[verify]["required_completion_outcomes"] == [
+        "goal_complete",
+        "continue_bounded",
+        "owner_judgment_required",
+        "stop",
+    ]
+
+    response = client.post(
+        "/api/plugins/kanban/tasks/bulk",
+        json={
+            "ids": [verify],
+            "status": "done",
+            "outcome": "owner_judgment_required",
+        },
+    )
+    assert response.json()["results"] == [{"id": verify, "ok": True}]
+
+    with kb.connect() as conn:
+        state = kb.get_project_loop(conn, "dashboard-contract")
+        gate_id = state.current_owner_gate_task_id
+        ordinary = kb.create_task(conn, title="ordinary")
+    board = client.get("/api/plugins/kanban/board").json()
+    tasks = {task["id"]: task for column in board["columns"] for task in column["tasks"]}
+    assert tasks[gate_id]["required_completion_outcomes"] == [
+        "goal_complete",
+        "continue_bounded",
+        "stop",
+    ]
+    assert tasks[ordinary]["required_completion_outcomes"] is None
+
+
+def test_bulk_control_completion_without_outcome_does_not_write(client):
+    with kb.connect() as conn:
+        verify = kb.create_task(conn, title="Verify", assignee="reviewer")
+        kb.configure_project_loop(
+            conn,
+            project_key="dashboard-missing-outcome",
+            goal="Reject incomplete control decisions",
+            acceptance_criteria=["No missing outcome writes"],
+            verify_task_id=verify,
+            max_rounds=2,
+            max_tasks=4,
+        )
+
+    response = client.post(
+        "/api/plugins/kanban/tasks/bulk",
+        json={"ids": [verify], "status": "done"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["results"][0]["ok"] is False
+    assert "Verify completion requires outcome" in response.json()["results"][0]["error"]
+    with kb.connect() as conn:
+        task = kb.get_task(conn, verify)
+        assert task is not None
+        assert task.status == "ready"
+        assert task.completion_outcome is None
+
+
 def test_bulk_status_running_rejected(client):
     """Bulk updates must match single-task PATCH: direct 'running' is invalid."""
     t = client.post("/api/plugins/kanban/tasks", json={"title": "x"}).json()["task"]
